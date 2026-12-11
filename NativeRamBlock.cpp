@@ -2,6 +2,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
@@ -86,6 +87,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
   //  - bitLock serializes Overlay::commitRun (bits, their bitmap blocks in write through, the dirty marks) and the flush timer state.
   // Lock order: page range, flush lock, bitLock; flushMutex before the flush lock. Reads take none of them.
   static constexpr uint32_t kStagePool = 16, kRanges = 32;
+  static constexpr uint64_t kMaxTransferBytes = 4ull << 20;   // the request size published to IOBlockStorageDriver
   uint8_t *stagePool[kStagePool] = {};
   uint32_t stageFree = 0, stageCount = 0;
   IOLock *poolLock = nullptr, *rangeLock = nullptr, *bitLock = nullptr, *flushMutex = nullptr;
@@ -428,6 +430,17 @@ bool NativeRamBlock::start(IOService *provider)
   }
   OSSafeReleaseNULL(medium);
   OSSafeReleaseNULL(characteristics);
+  // Transfer limits for IOBlockStorageDriver, which otherwise splits every request into 256 blocks (128 KiB): each piece pays the
+  // storage stack, the gate and a store command of its own. This device copies through its stage buffers and never DMAs from the
+  // caller's memory, so 4 MiB requests in any number of segments are fine; the store still sees runs of at most kStagePages pages.
+  static const struct { const char *key; uint64_t value; } kLimits[] = {
+    {kIOMaximumBlockCountReadKey, kMaxTransferBytes / 512}, {kIOMaximumBlockCountWriteKey, kMaxTransferBytes / 512},
+    {kIOMaximumByteCountReadKey, kMaxTransferBytes}, {kIOMaximumByteCountWriteKey, kMaxTransferBytes},
+    {kIOMaximumSegmentCountReadKey, kMaxTransferBytes / 4096}, {kIOMaximumSegmentCountWriteKey, kMaxTransferBytes / 4096},
+  };
+  for (const auto &limit : kLimits) {
+    if (OSNumber *number = OSNumber::withNumber(limit.value, 64)) { setProperty(limit.key, number); number->release(); }
+  }
   online = true;
   native_ram_block_ready = 1;
   registerService();
